@@ -221,6 +221,10 @@ struct InstallToolParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 struct ListCommandsParams {
+    /// Words to look for in a command's name or help, such as "tasks" or
+    /// "lock". A command has to match all of them. Omit to list everything.
+    #[serde(default)]
+    query: Option<String>,
     /// Include commands hidden from help. They are still runnable.
     #[serde(default)]
     include_hidden: bool,
@@ -379,6 +383,23 @@ fn tool_spec(tool: &str, version: Option<&str>) -> std::result::Result<String, E
     })
 }
 
+/// The lowercase words of a `list_commands` query, without the `mise` that a
+/// client asking about a whole command line puts first.
+fn query_words(query: Option<&str>) -> Vec<String> {
+    let words = query.unwrap_or_default().to_lowercase();
+    let words = words.split_whitespace().map(str::to_string).collect_vec();
+    match words.split_first() {
+        Some((first, rest)) if first == "mise" => rest.to_vec(),
+        _ => words,
+    }
+}
+
+/// Whether every word is in the command or its help. No words match everything.
+fn matches_query(words: &[String], command: &str, help: Option<&str>) -> bool {
+    let text = format!("{command} {}", help.unwrap_or_default()).to_lowercase();
+    words.iter().all(|word| text.contains(word))
+}
+
 #[tool_router]
 impl MiseServer {
     fn new(snapshot: &ProjectSnapshot) -> Self {
@@ -391,15 +412,19 @@ impl MiseServer {
 
     /// Every mise command, with what running it does to the world
     #[tool(
-        description = "List mise commands with their effect: `read`, `write`, `destructive`, or none if unclassified."
+        description = "List mise commands with their effect: `read`, `write`, `destructive`, or none if unclassified. Pass `query` to filter."
     )]
     async fn list_commands(
         &self,
-        Parameters(ListCommandsParams { include_hidden }): Parameters<ListCommandsParams>,
+        Parameters(ListCommandsParams {
+            query,
+            include_hidden,
+        }): Parameters<ListCommandsParams>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         fn walk(
             cmd: &usage::SpecCommand,
             path: &mut Vec<String>,
+            words: &[String],
             include_hidden: bool,
             out: &mut Vec<Value>,
         ) {
@@ -411,20 +436,38 @@ impl MiseServer {
                     continue;
                 }
                 path.push(name.clone());
-                out.push(json!({
-                    "command": path.join(" "),
-                    "help": sub.help,
-                    "effect": sub.effect.map(|e| e.as_str()),
-                    "hidden": sub.hide,
-                }));
-                walk(sub, path, include_hidden, out);
+                let command = path.join(" ");
+                if matches_query(words, &command, sub.help.as_deref()) {
+                    // Absent rather than null or false: there are hundreds of
+                    // these, and a client pays for every byte.
+                    let mut row = json!({ "command": command });
+                    if let Some(help) = &sub.help {
+                        row["help"] = json!(help);
+                    }
+                    if let Some(effect) = sub.effect {
+                        row["effect"] = json!(effect.as_str());
+                    }
+                    if sub.hide {
+                        row["hidden"] = json!(true);
+                    }
+                    out.push(row);
+                }
+
+                walk(sub, path, words, include_hidden, out);
                 path.pop();
             }
         }
 
         let mut commands = vec![];
-        walk(&self.spec.cmd, &mut vec![], include_hidden, &mut commands);
-        json_result(json!({ "bin": "mise", "commands": commands }))
+        walk(
+            &self.spec.cmd,
+            &mut vec![],
+            &query_words(query.as_deref()),
+            include_hidden,
+            &mut commands,
+        );
+        let text = json!({ "bin": "mise", "commands": commands }).to_string();
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     /// Install a tool with an optional version
@@ -1021,8 +1064,15 @@ mod tests {
 
     /// The text of every command row `list_commands` returns.
     async fn commands(include_hidden: bool) -> Vec<Value> {
+        commands_matching(None, include_hidden).await
+    }
+
+    async fn commands_matching(query: Option<&str>, include_hidden: bool) -> Vec<Value> {
         let res = MiseServer::new(&ProjectSnapshot::Unavailable)
-            .list_commands(Parameters(ListCommandsParams { include_hidden }))
+            .list_commands(Parameters(ListCommandsParams {
+                query: query.map(str::to_string),
+                include_hidden,
+            }))
             .await
             .unwrap();
         let ContentBlock::Text(text) = &res.content[0] else {
@@ -1050,6 +1100,28 @@ mod tests {
         assert_eq!(find(&commands, "install")["effect"], "write");
         assert_eq!(find(&commands, "prune")["effect"], "destructive");
         assert_eq!(find(&commands, "dotfiles origin")["effect"], "destructive");
+    }
+
+    #[tokio::test]
+    async fn list_commands_filters_by_query() {
+        let all = commands(false).await;
+        for (query, matches) in [
+            ("mise TASKS  ls", true),
+            ("bootstrap launchd", false), // hidden
+            ("no-such-command", false),
+        ] {
+            let found = commands_matching(Some(query), false).await;
+            assert_eq!(found.iter().any(|c| c["command"] == "tasks ls"), matches);
+            assert!(found.len() < all.len() / 4, "{query}: {}", found.len());
+            assert!(!found.iter().any(|c| c["command"] == "bootstrap launchd"));
+        }
+        assert_eq!(commands_matching(Some(" mise "), false).await, all);
+    }
+
+    #[tokio::test]
+    async fn list_commands_leaves_out_empty_fields() {
+        let all = json!(commands(true).await).to_string();
+        assert!(!all.contains(":null") && !all.contains(":false"));
     }
 
     #[tokio::test]
