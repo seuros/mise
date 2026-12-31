@@ -81,6 +81,14 @@ To let an assistant inspect a project you have not trusted, add
 and `run_task` fails, while the other resources still list the project's tools,
 tasks and config files.
 
+## Instructions {#instructions}
+
+When a client connects, the server tells it how to use the tools and resources
+below. That part is the same for every project. The server then adds what it
+found at startup: the names of the tasks and the requested tool versions,
+shortened when there are many. For a project whose config is not trusted, it adds
+only the `mise trust` command for you to run.
+
 ## Resources {#available-resources}
 
 Resources return JSON text. The server loads the project's configuration once

@@ -127,6 +127,12 @@ def test_initialize(proc):
 
     assert result["serverInfo"]["name"] == "mise", "wrong server name"
     print("✓ Server info correct")
+
+    base, _, project = result["instructions"].partition("\n\nAt startup:\n")
+    assert "`run_task`" in base, base
+    assert "Tasks: " in project and "test-task" in project, project
+    assert "secret123" not in result["instructions"], "instructions hold an env value"
+    print("✓ Instructions list the project's tasks")
     return 0
 
 
